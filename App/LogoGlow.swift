@@ -1,10 +1,12 @@
 // LogoGlow — menu bar control for the glowing Apple logo on PROLED MacBook Pros.
 //
 // Two levers into corebrightnessd:
-//   • live, no admin needed, via BrightnessSystemClient: `ClamshellUpdate` makes the
-//     logo's control module ramp its brightness factor to 0 (as if the lid shut) or back
-//     to 1, over `LEPWMFactorFadeDuration` seconds, which is settable too. That gives
-//     smooth fades of any length without touching the screen. Every effect is built on it.
+//   • live, no admin needed, via BrightnessSystemClient: `DisplayLogicalState` Blank (1) /
+//     Unblank (2) makes the logo's control module ramp its brightness factor to 0 or back
+//     to 1, over `LEPWMFactorFadeDuration` seconds, which is settable too. The screen and
+//     Night Shift ignore it, but the keyboard backlight would blank too, so every Blank is
+//     followed by a keyboard-only Unblank (setProperty:withKey:keyboardID:), which keeps
+//     the keys lit. (`ClamshellUpdate` also fades the logo; avoid it, same keyboard issue.)
 //   • brightness lock: the bundled `logoglow` CLI flattens CoreBrightness's logo curves
 //     and restarts the daemon. It needs root, so a one-time setup installs it with a
 //     sudoers rule that allows only that binary.
@@ -27,6 +29,23 @@ final class Brightness {
     private init() {
         dlopen("/System/Library/PrivateFrameworks/CoreBrightness.framework/CoreBrightness", RTLD_NOW)
         client = (NSClassFromString("BrightnessSystemClient") as? NSObject.Type)?.init()
+    }
+
+    private lazy var keyboardIDs: [UInt64] = {
+        guard let kb = (NSClassFromString("KeyboardBrightnessClient") as? NSObject.Type)?.init() else { return [] }
+        let sel = NSSelectorFromString("copyKeyboardBacklightIDs")
+        typealias Fn = @convention(c) (AnyObject, Selector) -> Unmanaged<NSArray>?
+        let ids = unsafeBitCast(kb.method(for: sel), to: Fn.self)(kb, sel)?.takeRetainedValue() as? [NSNumber]
+        return ids?.map { $0.uint64Value } ?? []
+    }()
+
+    /// Tell only the keyboard backlight the display is unblanked, so it never follows the logo down.
+    private func keepKeyboardLit() {
+        guard let c = client else { return }
+        let sel = NSSelectorFromString("setProperty:withKey:keyboardID:")
+        typealias Fn = @convention(c) (AnyObject, Selector, AnyObject, AnyObject, UInt64) -> Bool
+        let fn = unsafeBitCast(c.method(for: sel), to: Fn.self)
+        for id in keyboardIDs { _ = fn(c, sel, NSNumber(value: 2), "DisplayLogicalState" as NSString, id) }
     }
 
     private func set(_ value: NSNumber, _ key: String) {
@@ -56,7 +75,11 @@ final class Brightness {
             }
             if !force, self.lastLit == lit { return }
             self.lastLit = lit
-            self.set(NSNumber(value: !lit), "ClamshellUpdate")
+            self.set(NSNumber(value: lit ? 2 : 1), "DisplayLogicalState")
+            if !lit {
+                self.keepKeyboardLit()
+                self.queue.asyncAfter(deadline: .now() + 0.03) { self.keepKeyboardLit() } // belt and braces
+            }
         }
     }
 
@@ -64,7 +87,7 @@ final class Brightness {
     func restore(off: Bool) {
         queue.sync {
             self.set(NSNumber(value: off ? 0 : 2), "LEBacklightMode")
-            self.set(NSNumber(value: false), "ClamshellUpdate")
+            self.set(NSNumber(value: 2), "DisplayLogicalState")
             self.set(NSNumber(value: 0), "LEPWMFactorFadeDuration") // 0 = Apple's own curve
             self.lastLit = nil; self.lastFade = nil
         }
@@ -373,6 +396,13 @@ final class Glow: ObservableObject {
             // never leave the logo stuck dark mid-fade
             Brightness.shared.restore(off: UserDefaults.standard.string(forKey: "mode") == Mode.off.rawValue)
         }
+        let ws = NSWorkspace.shared.notificationCenter
+        ws.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.pause() }
+        }
+        ws.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.apply() }
+        }
         for sig in [SIGTERM, SIGINT] {
             signal(sig, SIG_IGN)
             let src = DispatchSource.makeSignalSource(signal: sig, queue: .main)
@@ -418,6 +448,14 @@ final class Glow: ObservableObject {
             agentChanged(agentEvent)
             if !hooksInstalled { note = "Connect Claude Code below so it can drive the logo." }
         }
+    }
+
+    /// Screen asleep: stop every effect so nothing lights the logo behind macOS's back.
+    func pause() {
+        timer?.invalidate(); timer = nil
+        flashOff?.cancel()
+        if beats.running { beats.stop() }
+        agents.stop()
     }
 
     /// Continuous breathing: each half-period is one full fade, so it never sits still.

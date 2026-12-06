@@ -73,12 +73,16 @@ and are read when the daemon starts:
 the daemon's `LEPWMState` property, which needs no root.
 
 The effects use a second, live lever that needs no root. Through `BrightnessSystemClient`,
-any app can send `ClamshellUpdate`, which makes the logo's control module ramp its
-brightness factor to 0 (as if the lid had closed) or back to 1. It can also set
-`LEPWMFactorFadeDuration`, which controls how long that ramp takes. The result is
-smooth fades of any length that leave the screen alone. Breathe, Music and Agents are
-timed sequences of those fades on top of whatever brightness is locked. On quit,
-LogoGlow hands both settings back to macOS.
+any app can send `DisplayLogicalState` Blank (1) or Unblank (2). That makes the logo's
+control module ramp its brightness factor to 0 or back to 1, over `LEPWMFactorFadeDuration`
+seconds, which apps can also set. The screen and Night Shift ignore it. The keyboard
+backlight would blank too, so every Blank is followed by a keyboard-only Unblank
+(`setProperty:withKey:keyboardID:`), which keeps the keys lit. `ClamshellUpdate` also fades
+the logo, but it drags the keyboard down with it, so LogoGlow doesn't use it.
+
+Breathe, Music and Agents are timed sequences of these fades on top of whatever brightness
+is locked. Effects pause while the screen sleeps. On quit, LogoGlow hands everything back
+to macOS.
 
 ## Notes
 
