@@ -72,10 +72,13 @@ and are read when the daemon starts:
 `corebrightnessd` (launchd brings it straight back). The live readout comes from
 the daemon's `LEPWMState` property, which needs no root.
 
-The effects use a second, live lever. Any app can set `LEBacklightMode` through
-`BrightnessSystemClient` (2 = lit, 0 = dark) with no root, and the change applies instantly.
-Breathe, Music and Agents are all timed sequences of that switch on top of whatever
-brightness is locked.
+The effects use a second, live lever that needs no root. Through `BrightnessSystemClient`,
+any app can send `ClamshellUpdate`, which makes the logo's control module ramp its
+brightness factor to 0 (as if the lid had closed) or back to 1. It can also set
+`LEPWMFactorFadeDuration`, which controls how long that ramp takes. The result is
+smooth fades of any length that leave the screen alone. Breathe, Music and Agents are
+timed sequences of those fades on top of whatever brightness is locked. On quit,
+LogoGlow hands both settings back to macOS.
 
 ## Notes
 

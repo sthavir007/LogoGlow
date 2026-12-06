@@ -1,8 +1,10 @@
 // LogoGlow — menu bar control for the glowing Apple logo on PROLED MacBook Pros.
 //
 // Two levers into corebrightnessd:
-//   • live, no admin needed: LEBacklightMode 2 (lit) / 0 (dark) via BrightnessSystemClient.
-//     Every effect (breathe, music, agents) is built from these.
+//   • live, no admin needed, via BrightnessSystemClient: `ClamshellUpdate` makes the
+//     logo's control module ramp its brightness factor to 0 (as if the lid shut) or back
+//     to 1, over `LEPWMFactorFadeDuration` seconds, which is settable too. That gives
+//     smooth fades of any length without touching the screen. Every effect is built on it.
 //   • brightness lock: the bundled `logoglow` CLI flattens CoreBrightness's logo curves
 //     and restarts the daemon. It needs root, so a one-time setup installs it with a
 //     sudoers rule that allows only that binary.
@@ -43,14 +45,32 @@ final class Brightness {
         return fn(c, sel, key as NSString)?.takeRetainedValue()
     }
 
-    /// Light or darken the logo. Cheap; safe to call often (dedupes).
-    func setLit(_ lit: Bool, force: Bool = false) {
+    private var lastFade: Double?
+
+    /// Fade the logo in or out over `fade` seconds. Cheap; safe to call often (dedupes).
+    func setLit(_ lit: Bool, fade: Double = 0.4, force: Bool = false) {
         queue.async {
+            if self.lastFade != fade || force {
+                self.lastFade = fade
+                self.set(NSNumber(value: max(0.02, fade)), "LEPWMFactorFadeDuration")
+            }
             if !force, self.lastLit == lit { return }
             self.lastLit = lit
-            self.set(NSNumber(value: lit ? 2 : 0), "LEBacklightMode")
+            self.set(NSNumber(value: !lit), "ClamshellUpdate")
         }
     }
+
+    /// Hand control back to macOS: lit (or Apple's persistent "off"), default fade timing.
+    func restore(off: Bool) {
+        queue.sync {
+            self.set(NSNumber(value: off ? 0 : 2), "LEBacklightMode")
+            self.set(NSNumber(value: false), "ClamshellUpdate")
+            self.set(NSNumber(value: 0), "LEPWMFactorFadeDuration") // 0 = Apple's own curve
+            self.lastLit = nil; self.lastFade = nil
+        }
+    }
+
+    func ensureEnabled() { queue.async { self.set(NSNumber(value: 2), "LEBacklightMode") } }
 
     var state: [String: Any]? { copy("LEPWMState") as? [String: Any] }
     var supported: Bool { state != nil }
@@ -343,14 +363,26 @@ final class Glow: ObservableObject {
         mode = Mode(rawValue: storedMode) ?? .steady
         beats.sensitivity = Float(musicSensitivity)
         beats.onBeat = { [weak self] in self?.flash() }
-        beats.onSilence = { [weak self] s in self?.musicSilent = s; if s { self?.cb.setLit(true) } else { self?.cb.setLit(false) } }
+        beats.onSilence = { [weak self] s in self?.musicSilent = s; self?.cb.setLit(s, fade: s ? 0.8 : 0.4) }
         agents.onEvent = { [weak self] e in self?.agentChanged(e) }
         Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
         }
+        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: nil) { _ in
+            // never leave the logo stuck dark mid-fade
+            Brightness.shared.restore(off: UserDefaults.standard.string(forKey: "mode") == Mode.off.rawValue)
+        }
+        for sig in [SIGTERM, SIGINT] {
+            signal(sig, SIG_IGN)
+            let src = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+            src.setEventHandler { NSApp.terminate(nil) }
+            src.resume()
+            signalSources.append(src)
+        }
         refresh()
         apply()
     }
+    private var signalSources: [DispatchSourceSignal] = []
 
     func refresh() {
         guard let s = cb.state else { supported = false; return }
@@ -367,21 +399,18 @@ final class Glow: ObservableObject {
         if mode != .music, beats.running { beats.stop() }
         if mode != .agents { agents.stop() }
         note = nil
+        cb.ensureEnabled()
 
         switch mode {
         case .steady:
-            cb.setLit(true, force: true)
+            cb.setLit(true, fade: 0.6, force: true)
         case .off:
-            cb.setLit(false, force: true)
+            cb.setLit(false, fade: 0.8, force: true)
         case .breathe:
-            var on = true
-            cb.setLit(true, force: true)
-            timer = Timer.scheduledTimer(withTimeInterval: breathePeriod / 2, repeats: true) { [weak self] _ in
-                on.toggle(); self?.cb.setLit(on)
-            }
+            pulse(period: breathePeriod)
         case .music:
             musicSilent = true
-            cb.setLit(true, force: true)
+            cb.setLit(true, fade: 0.5, force: true)
             if let err = beats.start() { note = err }
         case .agents:
             agents.start()
@@ -390,16 +419,32 @@ final class Glow: ObservableObject {
         }
     }
 
+    /// Continuous breathing: each half-period is one full fade, so it never sits still.
+    private func pulse(period: Double, until deadline: Date? = nil) {
+        timer?.invalidate()
+        let half = period / 2
+        var on = false
+        cb.setLit(false, fade: half, force: true)
+        timer = Timer.scheduledTimer(withTimeInterval: half, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            Task { @MainActor in
+                if let d = deadline, Date() > d { self.agentChanged(.idle); return }
+                on.toggle(); self.cb.setLit(on, fade: half)
+            }
+        }
+    }
+
+    /// Music: snap up on the beat, then glide back down.
     private func flash() {
         guard mode == .music, !musicSilent else { return }
         flashOff?.cancel()
-        cb.setLit(true)
+        cb.setLit(true, fade: 0.05)
         let off = DispatchWorkItem { [weak self] in
             guard let self, self.mode == .music, !self.musicSilent else { return }
-            self.cb.setLit(false)
+            self.cb.setLit(false, fade: 0.45)
         }
         flashOff = off
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.09, execute: off)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.07, execute: off)
     }
 
     private func agentChanged(_ e: AgentEvent) {
@@ -407,24 +452,9 @@ final class Glow: ObservableObject {
         guard mode == .agents else { return }
         timer?.invalidate(); timer = nil
         switch e {
-        case .idle:
-            cb.setLit(true, force: true)
-        case .working:            // slow pulse while it works
-            var on = true
-            cb.setLit(true, force: true)
-            timer = Timer.scheduledTimer(withTimeInterval: 0.8, repeats: true) { [weak self] _ in
-                on.toggle(); self?.cb.setLit(on)
-            }
-        case .attention:          // fast blink until it hears back (or 60 s)
-            var on = true
-            attentionDeadline = Date().addingTimeInterval(60)
-            timer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
-                guard let self else { return }
-                Task { @MainActor in
-                    if Date() > self.attentionDeadline { self.agentChanged(.idle); return }
-                    on.toggle(); self.cb.setLit(on)
-                }
-            }
+        case .idle:      cb.setLit(true, fade: 0.8, force: true)
+        case .working:   pulse(period: 2.4)                                        // slow breathing while it works
+        case .attention: pulse(period: 0.6, until: Date().addingTimeInterval(60))  // quick throb until you answer
         }
     }
 
@@ -477,8 +507,7 @@ final class Glow: ObservableObject {
 
     func quit() {
         beats.stop()
-        Brightness.shared.setLit(true, force: true) // never leave the logo stuck dark mid-blink
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { NSApp.terminate(nil) }
+        NSApp.terminate(nil) // willTerminate hands the logo back to macOS
     }
 }
 
