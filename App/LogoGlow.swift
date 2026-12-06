@@ -360,6 +360,7 @@ final class Glow: ObservableObject {
     private var musicSilent = true
 
     init() {
+        if breathePeriod < 1.5 { breathePeriod = 3 }
         mode = Mode(rawValue: storedMode) ?? .steady
         beats.sensitivity = Float(musicSensitivity)
         beats.onBeat = { [weak self] in self?.flash() }
@@ -606,7 +607,7 @@ struct Panel: View {
         case .breathe:
             VStack(alignment: .leading, spacing: 4) {
                 HStack { caption("Pulse every"); Spacer(); caption(String(format: "%.1f s", g.breathePeriod)) }
-                Slider(value: $g.breathePeriod, in: 0.6...8, step: 0.2)
+                Slider(value: $g.breathePeriod, in: 1.5...10, step: 0.5)
             }
         case .music:
             VStack(alignment: .leading, spacing: 4) {
