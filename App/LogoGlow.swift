@@ -1,0 +1,667 @@
+// LogoGlow — menu bar control for the glowing Apple logo on PROLED MacBook Pros.
+//
+// Two levers into corebrightnessd:
+//   • live, no admin needed: LEBacklightMode 2 (lit) / 0 (dark) via BrightnessSystemClient.
+//     Every effect (breathe, music, agents) is built from these.
+//   • brightness lock: the bundled `logoglow` CLI flattens CoreBrightness's logo curves
+//     and restarts the daemon. It needs root, so a one-time setup installs it with a
+//     sudoers rule that allows only that binary.
+
+import SwiftUI
+import AppKit
+import CoreAudio
+import AudioToolbox
+import ServiceManagement
+import Darwin
+
+// MARK: - CoreBrightness bridge
+
+final class Brightness {
+    static let shared = Brightness()
+    private let client: NSObject?
+    private let queue = DispatchQueue(label: "logoglow.cb")
+    private var lastLit: Bool?
+
+    private init() {
+        dlopen("/System/Library/PrivateFrameworks/CoreBrightness.framework/CoreBrightness", RTLD_NOW)
+        client = (NSClassFromString("BrightnessSystemClient") as? NSObject.Type)?.init()
+    }
+
+    private func set(_ value: NSNumber, _ key: String) {
+        guard let c = client else { return }
+        let sel = NSSelectorFromString("setProperty:forKey:")
+        typealias Fn = @convention(c) (AnyObject, Selector, AnyObject, AnyObject) -> Bool
+        let fn = unsafeBitCast(c.method(for: sel), to: Fn.self)
+        _ = fn(c, sel, value, key as NSString)
+    }
+
+    func copy(_ key: String) -> Any? {
+        guard let c = client else { return nil }
+        let sel = NSSelectorFromString("copyPropertyForKey:")
+        typealias Fn = @convention(c) (AnyObject, Selector, AnyObject) -> Unmanaged<AnyObject>?
+        let fn = unsafeBitCast(c.method(for: sel), to: Fn.self)
+        return fn(c, sel, key as NSString)?.takeRetainedValue()
+    }
+
+    /// Light or darken the logo. Cheap; safe to call often (dedupes).
+    func setLit(_ lit: Bool, force: Bool = false) {
+        queue.async {
+            if !force, self.lastLit == lit { return }
+            self.lastLit = lit
+            self.set(NSNumber(value: lit ? 2 : 0), "LEBacklightMode")
+        }
+    }
+
+    var state: [String: Any]? { copy("LEPWMState") as? [String: Any] }
+    var supported: Bool { state != nil }
+}
+
+// MARK: - Privileged helper (the logoglow CLI)
+
+enum Helper {
+    static let path = "/usr/local/bin/logoglow"
+
+    static var installed: Bool {
+        FileManager.default.isExecutableFile(atPath: path) && run(["/usr/bin/sudo", "-n", "-l", path]) == 0
+    }
+
+    @discardableResult
+    static func run(_ args: [String]) -> Int32 {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: args[0])
+        p.arguments = Array(args.dropFirst())
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { return -1 }
+        p.waitUntilExit()
+        return p.terminationStatus
+    }
+
+    static func sudo(_ args: [String]) -> Bool { run(["/usr/bin/sudo", "-n", path] + args) == 0 }
+
+    /// One admin prompt: copy the CLI to /usr/local/bin (root-owned) and allow
+    /// this user to run exactly that binary with sudo, no password.
+    static func install() -> Bool {
+        guard let cli = Bundle.main.path(forResource: "logoglow", ofType: nil) else { return false }
+        let user = NSUserName()
+        let script = """
+        set -e
+        T=$(mktemp)
+        printf '%s ALL=(root) NOPASSWD: \(path)\\n' '\(user)' > "$T"
+        /usr/sbin/visudo -cf "$T" >/dev/null
+        /usr/bin/install -d -m 755 /usr/local/bin
+        /usr/bin/install -o root -g wheel -m 755 '\(cli)' \(path)
+        /usr/bin/install -o root -g wheel -m 440 "$T" /etc/sudoers.d/logoglow
+        rm -f "$T"
+        """
+        return admin(script)
+    }
+
+    static func uninstall() -> Bool {
+        _ = sudo(["auto"])
+        return admin("rm -f /etc/sudoers.d/logoglow \(path)")
+    }
+
+    private static func admin(_ sh: String) -> Bool {
+        let escaped = sh.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+        var err: NSDictionary?
+        NSAppleScript(source: "do shell script \"\(escaped)\" with administrator privileges")?.executeAndReturnError(&err)
+        return err == nil
+    }
+}
+
+// MARK: - Music: tap system audio, find beats
+
+final class BeatDetector {
+    var onBeat: (() -> Void)?
+    var onSilence: ((Bool) -> Void)?
+    var sensitivity: Float = 0.5 // 0…1
+
+    private var tapID = AudioObjectID(kAudioObjectUnknown)
+    private var aggID = AudioObjectID(kAudioObjectUnknown)
+    private var procID: AudioDeviceIOProcID?
+    private let queue = DispatchQueue(label: "logoglow.audio", qos: .userInteractive)
+
+    private var lp: Float = 0
+    private var history = [Float](repeating: 0, count: 48)
+    private var hi = 0
+    private var lastBeat = Date.distantPast
+    private var lastSound = Date.distantPast
+    private var silent = true
+
+    private(set) var running = false
+
+    func start() -> String? {
+        guard !running else { return nil }
+        let desc = CATapDescription(stereoGlobalTapButExcludeProcesses: [])
+        desc.uuid = UUID()
+        desc.isPrivate = true
+        desc.muteBehavior = .unmuted
+        var err = AudioHardwareCreateProcessTap(desc, &tapID)
+        guard err == noErr else { return "Couldn't tap audio (\(err)). Allow LogoGlow under System Settings → Privacy → Audio Recording." }
+
+        var agg: [String: Any] = [
+            kAudioAggregateDeviceNameKey: "LogoGlow Tap",
+            kAudioAggregateDeviceUIDKey: UUID().uuidString,
+            kAudioAggregateDeviceIsPrivateKey: true,
+            kAudioAggregateDeviceIsStackedKey: false,
+            kAudioAggregateDeviceTapAutoStartKey: true,
+            kAudioAggregateDeviceTapListKey: [[kAudioSubTapUIDKey: desc.uuid.uuidString,
+                                               kAudioSubTapDriftCompensationKey: true]],
+        ]
+        if let out = Self.defaultOutputUID() {
+            agg[kAudioAggregateDeviceMainSubDeviceKey] = out
+            agg[kAudioAggregateDeviceSubDeviceListKey] = [[kAudioSubDeviceUIDKey: out]]
+        }
+        err = AudioHardwareCreateAggregateDevice(agg as CFDictionary, &aggID)
+        guard err == noErr else { stop(); return "Couldn't create audio device (\(err))." }
+
+        err = AudioDeviceCreateIOProcIDWithBlock(&procID, aggID, queue) { [weak self] _, input, _, _, _ in
+            self?.process(input)
+        }
+        guard err == noErr else { stop(); return "Couldn't read audio (\(err))." }
+        err = AudioDeviceStart(aggID, procID)
+        guard err == noErr else { stop(); return "Couldn't start audio (\(err))." }
+        running = true
+        return nil
+    }
+
+    func stop() {
+        if let p = procID { AudioDeviceStop(aggID, p); AudioDeviceDestroyIOProcID(aggID, p) }
+        procID = nil
+        if aggID != kAudioObjectUnknown { AudioHardwareDestroyAggregateDevice(aggID) }
+        if tapID != kAudioObjectUnknown { AudioHardwareDestroyProcessTap(tapID) }
+        aggID = AudioObjectID(kAudioObjectUnknown); tapID = AudioObjectID(kAudioObjectUnknown)
+        running = false
+    }
+
+    private func process(_ input: UnsafePointer<AudioBufferList>) {
+        let abl = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input))
+        var sum: Float = 0, n = 0
+        for buf in abl {
+            guard let data = buf.mData else { continue }
+            let count = Int(buf.mDataByteSize) / MemoryLayout<Float>.size
+            let s = data.assumingMemoryBound(to: Float.self)
+            for i in 0..<count {
+                lp += 0.02 * (s[i] - lp)          // ~150 Hz low-pass: kick drum & bass
+                sum += lp * lp
+            }
+            n += count
+        }
+        guard n > 0 else { return }
+        let energy = sum / Float(n)
+        let avg = history.reduce(0, +) / Float(history.count)
+        history[hi] = energy; hi = (hi + 1) % history.count
+
+        let now = Date()
+        if energy > 1e-6 { lastSound = now }
+        let isSilent = now.timeIntervalSince(lastSound) > 1.5
+        if isSilent != silent {
+            silent = isSilent
+            DispatchQueue.main.async { self.onSilence?(isSilent) }
+        }
+        let ratio = 1.9 - 0.8 * sensitivity              // 1.1 (twitchy) … 1.9 (only big hits)
+        if !isSilent, energy > avg * ratio, energy > 2e-5, now.timeIntervalSince(lastBeat) > 0.14 {
+            lastBeat = now
+            DispatchQueue.main.async { self.onBeat?() }
+        }
+    }
+
+    private static func defaultOutputUID() -> String? {
+        var dev = AudioObjectID(0)
+        var size = UInt32(MemoryLayout<AudioObjectID>.size)
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultSystemOutputDevice,
+                                              mScope: kAudioObjectPropertyScopeGlobal,
+                                              mElement: kAudioObjectPropertyElementMain)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &dev) == noErr else { return nil }
+        addr.mSelector = kAudioDevicePropertyDeviceUID
+        var uid: Unmanaged<CFString>?
+        size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(dev, &addr, 0, nil, &size, &uid) == noErr, let u = uid else { return nil }
+        return u.takeRetainedValue() as String
+    }
+}
+
+// MARK: - Agents: Claude Code hooks → Darwin notifications
+
+enum AgentEvent: String { case working, idle, attention }
+
+final class AgentListener {
+    static let prefix = "dev.logoglow.agent."
+    var onEvent: ((AgentEvent) -> Void)?
+    private var listening = false
+
+    // notifyutil -p posts notify(3) names; the Darwin notify center delivers them here.
+    func start() {
+        guard !listening else { return }
+        listening = true
+        let center = CFNotificationCenterGetDarwinNotifyCenter()
+        let me = Unmanaged.passUnretained(self).toOpaque()
+        for e in [AgentEvent.working, .idle, .attention] {
+            CFNotificationCenterAddObserver(center, me, { _, observer, name, _, _ in
+                guard let observer, let raw = name?.rawValue as String?,
+                      let e = AgentEvent(rawValue: String(raw.dropFirst(AgentListener.prefix.count))) else { return }
+                let me = Unmanaged<AgentListener>.fromOpaque(observer).takeUnretainedValue()
+                DispatchQueue.main.async { me.onEvent?(e) }
+            }, (Self.prefix + e.rawValue) as CFString, nil, .deliverImmediately)
+        }
+    }
+
+    func stop() {
+        guard listening else { return }
+        listening = false
+        CFNotificationCenterRemoveEveryObserver(CFNotificationCenterGetDarwinNotifyCenter(), Unmanaged.passUnretained(self).toOpaque())
+    }
+
+    // ~/.claude/settings.json hooks
+    static let settingsURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/settings.json")
+    static let hookEvents: [(String, AgentEvent)] = [
+        ("UserPromptSubmit", .working), ("PreToolUse", .working),
+        ("Notification", .attention), ("Stop", .idle),
+    ]
+
+    static var hooksInstalled: Bool {
+        (try? String(contentsOf: settingsURL, encoding: .utf8))?.contains(prefix) ?? false
+    }
+
+    static func setHooks(installed: Bool) -> String? {
+        var root: [String: Any] = [:]
+        if let data = try? Data(contentsOf: settingsURL) {
+            guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                return "~/.claude/settings.json isn't valid JSON; left it alone."
+            }
+            root = obj
+            try? data.write(to: settingsURL.appendingPathExtension("logoglow-backup"))
+        }
+        var hooks = root["hooks"] as? [String: Any] ?? [:]
+        for (event, agent) in hookEvents {
+            var groups = (hooks[event] as? [[String: Any]] ?? []).filter { group in
+                !((group["hooks"] as? [[String: Any]]) ?? []).contains { ($0["command"] as? String)?.contains(prefix) == true }
+            }
+            if installed {
+                groups.append(["matcher": "", "hooks": [["type": "command",
+                                                         "command": "/usr/bin/notifyutil -p \(prefix)\(agent.rawValue)"]]])
+            }
+            hooks[event] = groups.isEmpty ? nil : groups
+        }
+        root["hooks"] = hooks.isEmpty ? nil : hooks
+        do {
+            try FileManager.default.createDirectory(at: settingsURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let data = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+            try data.write(to: settingsURL, options: .atomic)
+        } catch { return "Couldn't write settings: \(error.localizedDescription)" }
+        return nil
+    }
+}
+
+// MARK: - Model
+
+enum Mode: String, CaseIterable, Identifiable {
+    case steady, breathe, music, agents, off
+    var id: String { rawValue }
+    var title: String { rawValue.capitalized }
+    var symbol: String {
+        switch self {
+        case .steady: "sun.max.fill"
+        case .breathe: "wind"
+        case .music: "music.note"
+        case .agents: "sparkles"
+        case .off: "moon.fill"
+        }
+    }
+}
+
+@MainActor
+final class Glow: ObservableObject {
+    @AppStorage("mode") private var storedMode = Mode.steady.rawValue
+    @AppStorage("breathePeriod") var breathePeriod = 3.0 { didSet { if mode == .breathe { apply() } } }
+    @AppStorage("musicSensitivity") var musicSensitivity = 0.5 { didSet { beats.sensitivity = Float(musicSensitivity) } }
+    @AppStorage("lockOn") var lockOn = false
+    @AppStorage("lockPercent") var lockPercent = 100.0
+
+    @Published var mode: Mode = .steady { didSet { storedMode = mode.rawValue; apply() } }
+    @Published var nits: Double = 0
+    @Published var screenNits: Double = 0
+    @Published var lux: Double = 0
+    @Published var supported = true
+    @Published var helperInstalled = Helper.installed
+    @Published var hooksInstalled = AgentListener.hooksInstalled
+    @Published var agentEvent: AgentEvent = .idle
+    @Published var note: String?
+    @Published var busy = false
+    @Published var launchAtLogin = SMAppService.mainApp.status == .enabled
+
+    nonisolated(unsafe) private let cb = Brightness.shared
+    private let beats = BeatDetector()
+    private let agents = AgentListener()
+    private var timer: Timer?
+    private var flashOff: DispatchWorkItem?
+    private var attentionDeadline = Date.distantPast
+    private var musicSilent = true
+
+    init() {
+        mode = Mode(rawValue: storedMode) ?? .steady
+        beats.sensitivity = Float(musicSensitivity)
+        beats.onBeat = { [weak self] in self?.flash() }
+        beats.onSilence = { [weak self] s in self?.musicSilent = s; if s { self?.cb.setLit(true) } else { self?.cb.setLit(false) } }
+        agents.onEvent = { [weak self] e in self?.agentChanged(e) }
+        Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.refresh() }
+        }
+        refresh()
+        apply()
+    }
+
+    func refresh() {
+        guard let s = cb.state else { supported = false; return }
+        supported = true
+        nits = (s["FinalNits"] as? NSNumber)?.doubleValue ?? 0
+        screenNits = (s["DisplayNits"] as? NSNumber)?.doubleValue ?? 0
+        lux = (s["Lux"] as? NSNumber)?.doubleValue ?? 0
+    }
+
+    // Run the current mode.
+    func apply() {
+        timer?.invalidate(); timer = nil
+        flashOff?.cancel()
+        if mode != .music, beats.running { beats.stop() }
+        if mode != .agents { agents.stop() }
+        note = nil
+
+        switch mode {
+        case .steady:
+            cb.setLit(true, force: true)
+        case .off:
+            cb.setLit(false, force: true)
+        case .breathe:
+            var on = true
+            cb.setLit(true, force: true)
+            timer = Timer.scheduledTimer(withTimeInterval: breathePeriod / 2, repeats: true) { [weak self] _ in
+                on.toggle(); self?.cb.setLit(on)
+            }
+        case .music:
+            musicSilent = true
+            cb.setLit(true, force: true)
+            if let err = beats.start() { note = err }
+        case .agents:
+            agents.start()
+            agentChanged(agentEvent)
+            if !hooksInstalled { note = "Connect Claude Code below so it can drive the logo." }
+        }
+    }
+
+    private func flash() {
+        guard mode == .music, !musicSilent else { return }
+        flashOff?.cancel()
+        cb.setLit(true)
+        let off = DispatchWorkItem { [weak self] in
+            guard let self, self.mode == .music, !self.musicSilent else { return }
+            self.cb.setLit(false)
+        }
+        flashOff = off
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.09, execute: off)
+    }
+
+    private func agentChanged(_ e: AgentEvent) {
+        agentEvent = e
+        guard mode == .agents else { return }
+        timer?.invalidate(); timer = nil
+        switch e {
+        case .idle:
+            cb.setLit(true, force: true)
+        case .working:            // slow pulse while it works
+            var on = true
+            cb.setLit(true, force: true)
+            timer = Timer.scheduledTimer(withTimeInterval: 0.8, repeats: true) { [weak self] _ in
+                on.toggle(); self?.cb.setLit(on)
+            }
+        case .attention:          // fast blink until it hears back (or 60 s)
+            var on = true
+            attentionDeadline = Date().addingTimeInterval(60)
+            timer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
+                guard let self else { return }
+                Task { @MainActor in
+                    if Date() > self.attentionDeadline { self.agentChanged(.idle); return }
+                    on.toggle(); self.cb.setLit(on)
+                }
+            }
+        }
+    }
+
+    // Brightness lock (admin helper).
+    func applyLock() {
+        guard helperInstalled else { return }
+        let pct = lockPercent, on = lockOn
+        busy = true
+        DispatchQueue.global().async {
+            let ok = on ? Helper.sudo(["set", String(format: "%.0f%%", pct)]) : Helper.sudo(["auto"])
+            DispatchQueue.main.async {
+                self.busy = false
+                if !ok { self.note = "Brightness helper failed. Try Settings → Reinstall helper." }
+                self.apply() // daemon restarted; put our mode back
+            }
+        }
+    }
+
+    func installHelper() {
+        busy = true
+        DispatchQueue.global().async {
+            let ok = Helper.install()
+            DispatchQueue.main.async {
+                self.busy = false
+                self.helperInstalled = Helper.installed
+                if ok, self.helperInstalled { self.lockOn = true; self.applyLock() }
+                else if !ok { self.note = "Setup cancelled." }
+            }
+        }
+    }
+
+    func uninstallHelper() {
+        DispatchQueue.global().async {
+            _ = Helper.uninstall()
+            DispatchQueue.main.async { self.helperInstalled = Helper.installed; self.lockOn = false; self.apply() }
+        }
+    }
+
+    func setHooks(_ on: Bool) {
+        note = AgentListener.setHooks(installed: on)
+        hooksInstalled = AgentListener.hooksInstalled
+        if mode == .agents, note == nil, !on { note = "Disconnected from Claude Code." }
+    }
+
+    func setLaunchAtLogin(_ on: Bool) {
+        do { if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() } }
+        catch { note = "Login item: \(error.localizedDescription)" }
+        launchAtLogin = SMAppService.mainApp.status == .enabled
+    }
+
+    func quit() {
+        beats.stop()
+        Brightness.shared.setLit(true, force: true) // never leave the logo stuck dark mid-blink
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { NSApp.terminate(nil) }
+    }
+}
+
+// MARK: - UI
+
+struct GlowMeter: View {
+    let nits: Double
+    var body: some View {
+        GeometryReader { g in
+            ZStack(alignment: .leading) {
+                Capsule().fill(.white.opacity(0.08))
+                Capsule()
+                    .fill(LinearGradient(colors: [.white.opacity(0.55), .white], startPoint: .leading, endPoint: .trailing))
+                    .frame(width: max(6, g.size.width * min(1, nits / 1000)))
+                    .shadow(color: .white.opacity(nits / 1000), radius: 8)
+                    .animation(.easeOut(duration: 0.25), value: nits)
+            }
+        }
+        .frame(height: 6)
+    }
+}
+
+struct ModeButton: View {
+    let mode: Mode
+    let selected: Bool
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 4) {
+                Image(systemName: mode.symbol).font(.system(size: 15, weight: .medium))
+                Text(mode.title).font(.system(size: 10, weight: .medium))
+            }
+            .frame(maxWidth: .infinity, minHeight: 50)
+            .background(RoundedRectangle(cornerRadius: 10).fill(selected ? Color.white.opacity(0.16) : Color.white.opacity(0.04)))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(selected ? Color.white.opacity(0.35) : .clear, lineWidth: 1))
+            .foregroundStyle(selected ? .white : .secondary)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+struct Panel: View {
+    @ObservedObject var g: Glow
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            header
+            if !g.supported {
+                Text("No glowing logo on this Mac. LogoGlow needs a MacBook Pro with the PROLED XDR display.")
+                    .font(.callout).foregroundStyle(.secondary)
+            } else {
+                modes
+                modeOptions
+                Divider().opacity(0.4)
+                lock
+            }
+            if let n = g.note {
+                Text(n).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            }
+            Divider().opacity(0.4)
+            footer
+        }
+        .padding(16)
+        .frame(width: 330)
+    }
+
+    var header: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("LogoGlow").font(.system(size: 15, weight: .semibold))
+                Spacer()
+                Text("\(Int(g.nits.rounded())) nits").font(.system(size: 12, weight: .medium).monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            GlowMeter(nits: g.nits)
+            Text("screen \(Int(g.screenNits)) nits · room \(Int(g.lux)) lux")
+                .font(.caption2.monospacedDigit()).foregroundStyle(.tertiary)
+        }
+    }
+
+    var modes: some View {
+        HStack(spacing: 6) {
+            ForEach(Mode.allCases) { m in
+                ModeButton(mode: m, selected: g.mode == m) { g.mode = m }
+            }
+        }
+    }
+
+    @ViewBuilder var modeOptions: some View {
+        switch g.mode {
+        case .steady:
+            caption(g.lockOn ? "Lit, locked at \(Int(g.lockPercent))%." : "Lit, following Apple's automatic brightness.")
+        case .off:
+            caption("Logo off.")
+        case .breathe:
+            VStack(alignment: .leading, spacing: 4) {
+                HStack { caption("Pulse every"); Spacer(); caption(String(format: "%.1f s", g.breathePeriod)) }
+                Slider(value: $g.breathePeriod, in: 0.6...8, step: 0.2)
+            }
+        case .music:
+            VStack(alignment: .leading, spacing: 4) {
+                caption("Flashes on the beat of whatever's playing. Stays lit when it's quiet.")
+                HStack { caption("Sensitivity"); Spacer(); caption("\(Int(g.musicSensitivity * 100))%") }
+                Slider(value: $g.musicSensitivity, in: 0...1)
+            }
+        case .agents:
+            VStack(alignment: .leading, spacing: 8) {
+                caption("Pulses while Claude Code works, blinks fast when it needs you.")
+                HStack {
+                    Circle().fill(g.agentEvent == .attention ? .orange : g.agentEvent == .working ? .green : .gray)
+                        .frame(width: 7, height: 7)
+                    caption(g.agentEvent == .attention ? "needs you" : g.agentEvent == .working ? "working" : "idle")
+                    Spacer()
+                    Button(g.hooksInstalled ? "Disconnect" : "Connect Claude Code") { g.setHooks(!g.hooksInstalled) }
+                        .controlSize(.small)
+                }
+            }
+        }
+    }
+
+    var lock: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if g.helperInstalled {
+                Toggle(isOn: Binding(get: { g.lockOn }, set: { g.lockOn = $0; g.applyLock() })) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Lock brightness").font(.system(size: 13, weight: .medium))
+                        Text("Ignore screen brightness and room light").font(.caption2).foregroundStyle(.secondary)
+                    }
+                }
+                .toggleStyle(.switch).controlSize(.small).disabled(g.busy)
+                if g.lockOn {
+                    HStack(spacing: 8) {
+                        Image(systemName: "sun.min").foregroundStyle(.secondary)
+                        Slider(value: $g.lockPercent, in: 2...100, step: 1) { editing in
+                            if !editing { g.applyLock() }
+                        }
+                        .disabled(g.busy)
+                        Image(systemName: "sun.max.fill").foregroundStyle(.secondary)
+                        Text("\(Int(g.lockPercent))%").font(.caption.monospacedDigit()).frame(width: 34, alignment: .trailing)
+                    }
+                    Button("Full send · 100%") { g.lockPercent = 100; g.applyLock() }
+                        .controlSize(.small).disabled(g.busy || g.lockPercent == 100)
+                }
+            } else {
+                Text("Brightness lock").font(.system(size: 13, weight: .medium))
+                caption("macOS ties the logo to your screen and the room light. Locking it needs a one-time admin password.")
+                Button("Enable brightness lock…") { g.installHelper() }.disabled(g.busy)
+            }
+        }
+    }
+
+    var footer: some View {
+        HStack {
+            Toggle("Open at login", isOn: Binding(get: { g.launchAtLogin }, set: { g.setLaunchAtLogin($0) }))
+                .toggleStyle(.checkbox).font(.caption)
+            Spacer()
+            Menu {
+                if g.helperInstalled {
+                    Button("Reinstall helper") { g.installHelper() }
+                    Button("Remove helper & restore Apple default") { g.uninstallHelper() }
+                }
+                Button("Quit LogoGlow") { g.quit() }
+            } label: { Image(systemName: "ellipsis.circle") }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+        }
+    }
+
+    func caption(_ s: String) -> some View {
+        Text(s).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+@main
+struct LogoGlowApp: App {
+    @StateObject private var glow = Glow()
+    var body: some Scene {
+        MenuBarExtra {
+            Panel(g: glow)
+        } label: {
+            Image(systemName: glow.mode == .off ? "light.min" : "light.max")
+                .symbolRenderingMode(.hierarchical)
+        }
+        .menuBarExtraStyle(.window)
+    }
+}
