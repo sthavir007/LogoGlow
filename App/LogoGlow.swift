@@ -337,6 +337,45 @@ final class AgentListener {
     }
 }
 
+// MARK: - Power: are we charging?
+
+import IOKit.ps
+
+final class PowerMonitor {
+    struct State: Equatable { var onAC = false; var charging = false; var percent = 0 }
+    var onChange: ((State, State) -> Void)?
+    private(set) var state = State()
+    private var source: CFRunLoopSource?
+
+    func start() {
+        state = Self.read()
+        let ctx = Unmanaged.passUnretained(self).toOpaque()
+        source = IOPSNotificationCreateRunLoopSource({ ctx in
+            guard let ctx else { return }
+            let me = Unmanaged<PowerMonitor>.fromOpaque(ctx).takeUnretainedValue()
+            let old = me.state, new = PowerMonitor.read()
+            guard new != old else { return }
+            me.state = new
+            me.onChange?(old, new)
+        }, ctx)?.takeRetainedValue()
+        if let source { CFRunLoopAddSource(CFRunLoopGetMain(), source, .defaultMode) }
+    }
+
+    static func read() -> State {
+        guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let list = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef] else { return State() }
+        for ps in list {
+            guard let d = IOPSGetPowerSourceDescription(info, ps)?.takeUnretainedValue() as? [String: Any],
+                  d[kIOPSTypeKey] as? String == kIOPSInternalBatteryType else { continue }
+            let cur = d[kIOPSCurrentCapacityKey] as? Int ?? 0, max = d[kIOPSMaxCapacityKey] as? Int ?? 100
+            return State(onAC: d[kIOPSPowerSourceStateKey] as? String == kIOPSACPowerValue,
+                         charging: d[kIOPSIsChargingKey] as? Bool ?? false,
+                         percent: max > 0 ? cur * 100 / max : 0)
+        }
+        return State()
+    }
+}
+
 // MARK: - Model
 
 enum Mode: String, CaseIterable, Identifiable {
@@ -361,6 +400,8 @@ final class Glow: ObservableObject {
     @AppStorage("musicSensitivity") var musicSensitivity = 0.5 { didSet { beats.sensitivity = Float(musicSensitivity) } }
     @AppStorage("lockOn") var lockOn = false
     @AppStorage("lockPercent") var lockPercent = 100.0
+    @AppStorage("chargePulse") var chargePulse = true { didSet { if mode == .steady { apply() } } }
+    @Published var power = PowerMonitor.State()
 
     @Published var mode: Mode = .steady { didSet { storedMode = mode.rawValue; apply() } }
     @Published var nits: Double = 0
@@ -381,6 +422,8 @@ final class Glow: ObservableObject {
     private var flashOff: DispatchWorkItem?
     private var attentionDeadline = Date.distantPast
     private var musicSilent = true
+    private let powerMonitor = PowerMonitor()
+    private var chargeGen = 0
 
     init() {
         if breathePeriod < 1.5 { breathePeriod = 3 }
@@ -410,6 +453,11 @@ final class Glow: ObservableObject {
             src.resume()
             signalSources.append(src)
         }
+        powerMonitor.onChange = { [weak self] old, new in
+            Task { @MainActor in self?.powerChanged(old, new) }
+        }
+        powerMonitor.start()
+        power = powerMonitor.state
         refresh()
         apply()
     }
@@ -425,6 +473,7 @@ final class Glow: ObservableObject {
 
     // Run the current mode.
     func apply() {
+        chargeGen += 1
         timer?.invalidate(); timer = nil
         flashOff?.cancel()
         if mode != .music, beats.running { beats.stop() }
@@ -434,7 +483,8 @@ final class Glow: ObservableObject {
 
         switch mode {
         case .steady:
-            cb.setLit(true, fade: 0.6, force: true)
+            if chargePulse, power.charging { chargeLoop() }
+            else { cb.setLit(true, fade: 0.6, force: true) }
         case .off:
             cb.setLit(false, fade: 0.8, force: true)
         case .breathe:
@@ -452,10 +502,56 @@ final class Glow: ObservableObject {
 
     /// Screen asleep: stop every effect so nothing lights the logo behind macOS's back.
     func pause() {
+        chargeGen += 1
         timer?.invalidate(); timer = nil
         flashOff?.cancel()
         if beats.running { beats.stop() }
         agents.stop()
+    }
+
+    /// Charging: power swells in slowly, then drops away fast, like it's filling up.
+    /// The lower the battery, the harder it works: a quicker swell.
+    private func chargeLoop() {
+        chargeGen += 1
+        let gen = chargeGen
+        func cycle() {
+            guard gen == chargeGen else { return }
+            let pct = Double(power.percent) / 100
+            let rise = 0.9 + 1.3 * pct          // 0.9 s nearly empty … 2.2 s nearly full
+            cb.setLit(true, fade: rise)
+            DispatchQueue.main.asyncAfter(deadline: .now() + rise * 0.8) { [weak self] in
+                guard let self, gen == self.chargeGen else { return }
+                self.cb.setLit(false, fade: 0.35)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) { cycle() }
+            }
+        }
+        cb.setLit(false, fade: 0.3, force: true)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { cycle() }
+    }
+
+    /// Plug in: two quick blips, then the charge pulse. Unplug or full: settle to steady.
+    private func powerChanged(_ old: PowerMonitor.State, _ new: PowerMonitor.State) {
+        power = new
+        guard mode == .steady, chargePulse, old.charging != new.charging else { return }
+        chargeGen += 1
+        let gen = chargeGen
+        if new.charging {
+            let steps: [(Bool, Double, Double)] = [(false, 0.08, 0.12), (true, 0.08, 0.18), (false, 0.08, 0.12), (true, 0.08, 0.5)]
+            var t = 0.0
+            for (lit, fade, hold) in steps {
+                DispatchQueue.main.asyncAfter(deadline: .now() + t) { [weak self] in
+                    guard let self, gen == self.chargeGen else { return }
+                    self.cb.setLit(lit, fade: fade)
+                }
+                t += hold
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + t) { [weak self] in
+                guard let self, gen == self.chargeGen else { return }
+                self.chargeLoop()
+            }
+        } else {
+            cb.setLit(true, fade: 0.8, force: true)
+        }
     }
 
     /// Continuous breathing: each half-period is one full fade, so it never sits still.
@@ -639,7 +735,18 @@ struct Panel: View {
     @ViewBuilder var modeOptions: some View {
         switch g.mode {
         case .steady:
-            caption(g.lockOn ? "Lit, locked at \(Int(g.lockPercent))%." : "Lit, following Apple's automatic brightness.")
+            VStack(alignment: .leading, spacing: 6) {
+                caption(g.lockOn ? "Lit, locked at \(Int(g.lockPercent))%." : "Lit, following Apple's automatic brightness.")
+                Toggle(isOn: $g.chargePulse) {
+                    HStack(spacing: 5) {
+                        Image(systemName: g.power.charging ? "bolt.fill" : "bolt")
+                            .foregroundStyle(g.power.charging ? .green : .secondary)
+                        Text("Pulse while charging").font(.caption)
+                        if g.power.charging { Text("· \(g.power.percent)%").font(.caption.monospacedDigit()).foregroundStyle(.secondary) }
+                    }
+                }
+                .toggleStyle(.switch).controlSize(.mini)
+            }
         case .off:
             caption("Logo off.")
         case .breathe:
