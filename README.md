@@ -7,6 +7,7 @@ A menu bar app for the glowing Apple logo on the 2026 PROLED MacBook Pro.
 - **Charging pulse**: in Steady, the logo slowly swells and drops while the Mac charges, faster when the battery is low. It double-blips when you plug in and settles when you unplug or hit full.
 - **Breathe**: pulse at a speed you pick
 - **Music**: flash on the beat of whatever your Mac is playing
+- **Pulse brightness**: cap how bright pulses get, with an automatic softer level in a dark room so the logo doesn't light up your bedroom
 - **Agents**: pulse while Claude Code is working, blink fast when it needs you
 
 macOS ties the logo to your screen brightness and the light sensor, and Apple's
@@ -80,6 +81,9 @@ seconds, which apps can also set. The screen and Night Shift ignore it. The keyb
 backlight would blank too, so every Blank is followed by a keyboard-only Unblank
 (`setProperty:withKey:keyboardID:`), which keeps the keys lit. `ClamshellUpdate` also fades
 the logo, but it drags the keyboard down with it, so LogoGlow doesn't use it.
+
+Pulses can stop short of full brightness: LogoGlow fades up, reads the live `Factor` from
+`LEPWMState` every ~12 ms, and turns around the moment it hits the target level.
 
 Breathe, Music and Agents are timed sequences of these fades on top of whatever brightness
 is locked. Effects pause while the screen sleeps. On quit, LogoGlow hands everything back

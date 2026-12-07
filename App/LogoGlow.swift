@@ -66,9 +66,48 @@ final class Brightness {
 
     private var lastFade: Double?
 
+    private var swellGen = 0
+
+    var factor: Double { (state?["Factor"] as? NSNumber)?.doubleValue ?? 0 }
+
+    private func setFade(_ fade: Double) {
+        if lastFade != fade { lastFade = fade; set(NSNumber(value: max(0.02, fade)), "LEPWMFactorFadeDuration") }
+    }
+
+    /// One pulse that tops out at `peak` (0…1 of the locked brightness): fade up, and the
+    /// moment the logo's factor reaches `peak`, turn around and fade back down. The ramp
+    /// eases out, so the up-fade is stretched to land on `peak` after about `rise` seconds.
+    func swell(peak: Double, rise: Double, fall: Double) {
+        queue.async {
+            self.swellGen += 1
+            let gen = self.swellGen
+            let p = min(max(peak, 0.03), 1)
+            let stretch = p >= 0.97 ? 1 : 1 - (1 - p).squareRoot()   // ease-out: time to reach p
+            self.setFade(min(20, rise / stretch))
+            self.lastLit = true
+            self.set(NSNumber(value: 2), "DisplayLogicalState")
+            let start = Date()
+            func check() {
+                guard gen == self.swellGen else { return }
+                let elapsed = Date().timeIntervalSince(start)
+                if self.factor >= p - 0.01 || elapsed > rise * 1.5 + 0.3 {
+                    self.setFade(fall)
+                    self.lastLit = false
+                    self.set(NSNumber(value: 1), "DisplayLogicalState")
+                    self.keepKeyboardLit()
+                    self.queue.asyncAfter(deadline: .now() + 0.03) { self.keepKeyboardLit() }
+                } else {
+                    self.queue.asyncAfter(deadline: .now() + 0.012) { check() }
+                }
+            }
+            check()
+        }
+    }
+
     /// Fade the logo in or out over `fade` seconds. Cheap; safe to call often (dedupes).
     func setLit(_ lit: Bool, fade: Double = 0.4, force: Bool = false) {
         queue.async {
+            self.swellGen += 1  // cancel any pulse in flight
             if self.lastFade != fade || force {
                 self.lastFade = fade
                 self.set(NSNumber(value: max(0.02, fade)), "LEPWMFactorFadeDuration")
@@ -400,6 +439,15 @@ final class Glow: ObservableObject {
     @AppStorage("musicSensitivity") var musicSensitivity = 0.5 { didSet { beats.sensitivity = Float(musicSensitivity) } }
     @AppStorage("lockOn") var lockOn = false
     @AppStorage("lockPercent") var lockPercent = 100.0
+    @AppStorage("pulsePercent") var pulsePercent = 60.0
+    @AppStorage("dimInDark") var dimInDark = true
+    @AppStorage("darkPercent") var darkPercent = 15.0
+    /// How bright pulses get right now: softer when the room is dark.
+    var pulsePeak: Double {
+        let base = pulsePercent / 100
+        return dimInDark && isDark ? min(base, darkPercent / 100) : base
+    }
+    var isDark: Bool { lux < 15 }
     @AppStorage("chargePulse") var chargePulse = true { didSet { if mode == .steady { apply() } } }
     @Published var power = PowerMonitor.State()
 
@@ -518,12 +566,8 @@ final class Glow: ObservableObject {
             guard gen == chargeGen else { return }
             let pct = Double(power.percent) / 100
             let rise = 0.9 + 1.3 * pct          // 0.9 s nearly empty … 2.2 s nearly full
-            cb.setLit(true, fade: rise)
-            DispatchQueue.main.asyncAfter(deadline: .now() + rise * 0.8) { [weak self] in
-                guard let self, gen == self.chargeGen else { return }
-                self.cb.setLit(false, fade: 0.35)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) { cycle() }
-            }
+            cb.swell(peak: pulsePeak, rise: rise, fall: 0.35)
+            DispatchQueue.main.asyncAfter(deadline: .now() + rise + 0.35 + 0.5) { cycle() }
         }
         cb.setLit(false, fade: 0.3, force: true)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { cycle() }
@@ -536,15 +580,14 @@ final class Glow: ObservableObject {
         chargeGen += 1
         let gen = chargeGen
         if new.charging {
-            let steps: [(Bool, Double, Double)] = [(false, 0.08, 0.12), (true, 0.08, 0.18), (false, 0.08, 0.12), (true, 0.08, 0.5)]
-            var t = 0.0
-            for (lit, fade, hold) in steps {
-                DispatchQueue.main.asyncAfter(deadline: .now() + t) { [weak self] in
+            cb.setLit(false, fade: 0.1, force: true)
+            for at in [0.2, 0.5] {
+                DispatchQueue.main.asyncAfter(deadline: .now() + at) { [weak self] in
                     guard let self, gen == self.chargeGen else { return }
-                    self.cb.setLit(lit, fade: fade)
+                    self.cb.swell(peak: self.pulsePeak, rise: 0.07, fall: 0.12)
                 }
-                t += hold
             }
+            let t = 1.0
             DispatchQueue.main.asyncAfter(deadline: .now() + t) { [weak self] in
                 guard let self, gen == self.chargeGen else { return }
                 self.chargeLoop()
@@ -558,28 +601,22 @@ final class Glow: ObservableObject {
     private func pulse(period: Double, until deadline: Date? = nil) {
         timer?.invalidate()
         let half = period / 2
-        var on = false
-        cb.setLit(false, fade: half, force: true)
-        timer = Timer.scheduledTimer(withTimeInterval: half, repeats: true) { [weak self] _ in
+        cb.setLit(false, fade: 0.4, force: true)
+        let beat = { [weak self] in
             guard let self else { return }
-            Task { @MainActor in
-                if let d = deadline, Date() > d { self.agentChanged(.idle); return }
-                on.toggle(); self.cb.setLit(on, fade: half)
-            }
+            if let d = deadline, Date() > d { self.agentChanged(.idle); return }
+            self.cb.swell(peak: self.pulsePeak, rise: half, fall: half)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { beat() }
+        timer = Timer.scheduledTimer(withTimeInterval: period, repeats: true) { _ in
+            Task { @MainActor in beat() }
         }
     }
 
     /// Music: snap up on the beat, then glide back down.
     private func flash() {
         guard mode == .music, !musicSilent else { return }
-        flashOff?.cancel()
-        cb.setLit(true, fade: 0.05)
-        let off = DispatchWorkItem { [weak self] in
-            guard let self, self.mode == .music, !self.musicSilent else { return }
-            self.cb.setLit(false, fade: 0.45)
-        }
-        flashOff = off
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.07, execute: off)
+        cb.swell(peak: pulsePeak, rise: 0.05, fall: 0.45)
     }
 
     private func agentChanged(_ e: AgentEvent) {
@@ -697,6 +734,7 @@ struct Panel: View {
             } else {
                 modes
                 modeOptions
+                if g.mode != .off { pulseLevel }
                 Divider().opacity(0.4)
                 lock
             }
@@ -770,6 +808,31 @@ struct Panel: View {
                     Spacer()
                     Button(g.hooksInstalled ? "Disconnect" : "Connect Claude Code") { g.setHooks(!g.hooksInstalled) }
                         .controlSize(.small)
+                }
+            }
+        }
+    }
+
+    var pulseLevel: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                caption("Pulse brightness")
+                Slider(value: $g.pulsePercent, in: 5...100, step: 5)
+                Text("\(Int(g.pulsePercent))%").font(.caption.monospacedDigit()).frame(width: 34, alignment: .trailing)
+            }
+            Toggle(isOn: $g.dimInDark) {
+                HStack(spacing: 5) {
+                    Image(systemName: "moon.zzz.fill").foregroundStyle(g.dimInDark && g.isDark ? .indigo : .secondary)
+                    Text(g.dimInDark && g.isDark ? "Dark room: pulses softened to \(Int(min(g.pulsePercent, g.darkPercent)))%"
+                                                 : "Softer pulses in a dark room").font(.caption)
+                }
+            }
+            .toggleStyle(.switch).controlSize(.mini)
+            if g.dimInDark {
+                HStack(spacing: 8) {
+                    caption("Dark-room level")
+                    Slider(value: $g.darkPercent, in: 3...60, step: 1)
+                    Text("\(Int(g.darkPercent))%").font(.caption.monospacedDigit()).frame(width: 34, alignment: .trailing)
                 }
             }
         }
