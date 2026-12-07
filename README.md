@@ -5,6 +5,7 @@ A menu bar app for the glowing Apple logo on the 2026 PROLED MacBook Pro.
 - **Lock brightness**: pin the logo at any level up to **full brightness**, even with your screen dimmed in a dark room
 - **Steady / Off**: always lit, or dark
 - **Charging pulse**: in Steady, the logo slowly swells and drops while the Mac charges, faster when the battery is low. It double-blips when you plug in and settles when you unplug or hit full.
+- **Lid-closed charge light**: close the lid while charging and the soft pulse keeps going under the lid. When charging finishes, the logo fades out and the Mac sleeps. The helper's `lidawake` turns off `pmset disablesleep` the moment the app stops checking in (90 s), or after 4 h, so a crash can't leave your Mac unable to sleep.
 - **Breathe**: pulse at a speed you pick
 - **Music**: flash on the beat of whatever your Mac is playing
 - **Pulse brightness**: cap how bright pulses get, with an automatic softer level in a dark room so the logo doesn't light up your bedroom

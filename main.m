@@ -16,6 +16,13 @@
 #import <objc/message.h>
 #include <dlfcn.h>
 #include <unistd.h>
+#include <signal.h>
+#include <sys/stat.h>
+#include <time.h>
+
+#define LOGOGLOW_VERSION "2"
+static const char *kWatchdogPid = "/var/run/logoglow-lidawake.pid";
+static void LidAwakeOff(void);
 
 static NSString *const kDomain = @"com.apple.CoreBrightness";
 static NSString *const kMode = @"LEBacklightMode";
@@ -114,6 +121,7 @@ static void Pin(double nits, const char *cmd) {
 
 static void Auto(void) {
     RequireRoot("auto");
+    LidAwakeOff();
     NSUserDefaults *u = Defaults();
     for (NSString *k in TableKeys()) [u removeObjectForKey:k];
     [u removeObjectForKey:kMode];
@@ -130,6 +138,53 @@ static void Off(void) {
     printf("logo off\n");
 }
 
+// ---- lid-closed charge light: keep the Mac awake with the lid shut, safely ----
+// `lidawake on <heartbeat>` sets `pmset disablesleep 1` and leaves a root watchdog that
+// turns it back off as soon as the app stops touching <heartbeat> (90 s), or after 4 h.
+// So a crashed or quit app can never leave the Mac unable to sleep in a bag.
+
+static void SetDisableSleep(BOOL on) {
+    system(on ? "/usr/bin/pmset -a disablesleep 1 >/dev/null 2>&1" : "/usr/bin/pmset -a disablesleep 0 >/dev/null 2>&1");
+}
+
+static void KillWatchdog(void) {
+    FILE *f = fopen(kWatchdogPid, "r");
+    if (!f) return;
+    int pid = 0;
+    if (fscanf(f, "%d", &pid) == 1 && pid > 1 && pid != getpid()) kill(pid, SIGTERM);
+    fclose(f);
+    unlink(kWatchdogPid);
+}
+
+static void LidAwakeOff(void) {
+    KillWatchdog();
+    SetDisableSleep(NO);
+}
+
+static void LidAwakeOn(const char *heartbeat) {
+    KillWatchdog();
+    SetDisableSleep(YES);
+    pid_t pid = fork();
+    if (pid != 0) return;              // parent returns; child becomes the watchdog
+    setsid();
+    pid = fork();
+    if (pid != 0) _exit(0);
+    freopen("/dev/null", "r", stdin); freopen("/dev/null", "w", stdout); freopen("/dev/null", "w", stderr);
+    FILE *f = fopen(kWatchdogPid, "w");
+    if (f) { fprintf(f, "%d\n", getpid()); fclose(f); }
+    time_t started = time(NULL);
+    for (;;) {
+        sleep(15);
+        struct stat st;
+        BOOL fresh = stat(heartbeat, &st) == 0 && time(NULL) - st.st_mtime < 90;
+        if (!fresh || time(NULL) - started > 4 * 3600) {
+            SetDisableSleep(NO);
+            unlink(kWatchdogPid);
+            _exit(0);
+        }
+    }
+}
+
 static void Usage(void) {
     printf("logoglow — control the glowing Apple logo on PROLED MacBook Pros\n\n"
            "  logoglow                 show logo status\n"
@@ -137,7 +192,10 @@ static void Usage(void) {
            "  sudo logoglow max        pin the logo at full brightness (1000 nits)\n"
            "  sudo logoglow set <n>    pin the logo at n nits (12.5–1000) or n%% (e.g. 60%%)\n"
            "  sudo logoglow off        turn the logo off\n"
-           "  sudo logoglow auto       undo everything, back to Apple's default\n");
+           "  sudo logoglow auto       undo everything, back to Apple's default\n"
+           "  sudo logoglow lidawake on <file> | off\n"
+           "                           (used by the app) keep the Mac awake with the lid closed\n"
+           "                           while <file> is touched at least every 90 s, max 4 h\n");
 }
 
 int main(int argc, const char *argv[]) {
@@ -156,6 +214,9 @@ int main(int argc, const char *argv[]) {
             Pin(n, "set <n>");
         }
         else if ([cmd isEqual:@"off"]) Off();
+        else if ([cmd isEqual:@"version"]) printf("%s\n", LOGOGLOW_VERSION);
+        else if ([cmd isEqual:@"lidawake"] && argc > 2 && !strcmp(argv[2], "on") && argc > 3) { RequireRoot("lidawake"); LidAwakeOn(argv[3]); }
+        else if ([cmd isEqual:@"lidawake"] && argc > 2 && !strcmp(argv[2], "off")) { RequireRoot("lidawake"); LidAwakeOff(); }
         else if ([cmd isEqual:@"on"] || [cmd isEqual:@"auto"]) Auto();
         else { Usage(); return [cmd isEqual:@"help"] || [cmd isEqual:@"-h"] ? 0 : 1; }
     }

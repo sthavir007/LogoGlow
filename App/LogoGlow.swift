@@ -40,6 +40,28 @@ final class Brightness {
     }()
 
     /// Tell only the keyboard backlight the display is unblanked, so it never follows the logo down.
+    /// Lid closed: tell the logo module the lid is open (so its factor isn't forced to 0),
+    /// but tell the keyboard backlight it's closed (so the keys stay dark under the lid).
+    func holdLidOpen() {
+        queue.async {
+            self.set(NSNumber(value: false), "ClamshellUpdate")
+            self.toKeyboards(NSNumber(value: true), "ClamshellUpdate")
+        }
+    }
+
+    /// Lid really open again: hand the keyboard its true state back.
+    func releaseLid() {
+        queue.async { self.toKeyboards(NSNumber(value: false), "ClamshellUpdate") }
+    }
+
+    private func toKeyboards(_ value: NSNumber, _ key: String) {
+        guard let c = client else { return }
+        let sel = NSSelectorFromString("setProperty:withKey:keyboardID:")
+        typealias Fn = @convention(c) (AnyObject, Selector, AnyObject, AnyObject, UInt64) -> Bool
+        let fn = unsafeBitCast(c.method(for: sel), to: Fn.self)
+        for id in keyboardIDs { _ = fn(c, sel, value, key as NSString, id) }
+    }
+
     private func keepKeyboardLit() {
         guard let c = client else { return }
         let sel = NSSelectorFromString("setProperty:withKey:keyboardID:")
@@ -142,6 +164,20 @@ final class Brightness {
 
 enum Helper {
     static let path = "/usr/local/bin/logoglow"
+
+    static let version = "2"
+    /// Installed, but an older build than the one inside this app.
+    static var outdated: Bool {
+        guard FileManager.default.isExecutableFile(atPath: path) else { return false }
+        let p = Process(), out = Pipe()
+        p.executableURL = URL(fileURLWithPath: path); p.arguments = ["version"]
+        p.standardOutput = out; p.standardError = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return true }
+        p.waitUntilExit()
+        let v = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return v != version
+    }
 
     static var installed: Bool {
         FileManager.default.isExecutableFile(atPath: path) && run(["/usr/bin/sudo", "-n", "-l", path]) == 0
@@ -376,6 +412,18 @@ final class AgentListener {
     }
 }
 
+// MARK: - Lid
+
+enum Lid {
+    static var closed: Bool {
+        let root = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+        defer { IOObjectRelease(root) }
+        let v = IORegistryEntryCreateCFProperty(root, "AppleClamshellState" as CFString, kCFAllocatorDefault, 0)?
+            .takeRetainedValue() as? Bool
+        return v ?? false
+    }
+}
+
 // MARK: - Power: are we charging?
 
 import IOKit.ps
@@ -447,7 +495,68 @@ final class Glow: ObservableObject {
         let base = pulsePercent / 100
         return dimInDark && isDark ? min(base, darkPercent / 100) : base
     }
-    var isDark: Bool { lux < 15 }
+    var isDark: Bool { lux < 15 || lidMode }   // under a closed lid it's always "dark"
+
+    // Lid-closed charge light
+    @AppStorage("lidLight") var lidLight = true { didSet { syncLidAwake() } }
+    @Published var helperOutdated = Helper.outdated
+    @Published var lidMode = false          // lid shut and we're pulsing under it
+    private var lidAwake = false
+    private var lastHeartbeat = Date.distantPast
+    private var wasLidClosed = Lid.closed
+    static let heartbeatURL: URL = {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("LogoGlow", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("lid-light-heartbeat")
+    }()
+
+    var lidLightWanted: Bool {
+        lidLight && chargePulse && mode == .steady && power.charging && helperInstalled && !helperOutdated
+    }
+
+    /// While charging (and wanted), keep the Mac from sleeping when the lid shuts, via the
+    /// helper's watchdogged `lidawake`. A heartbeat file proves we're still alive.
+    func syncLidAwake() {
+        let want = lidLightWanted
+        if want != lidAwake {
+            lidAwake = want
+            let args = want ? ["lidawake", "on", Self.heartbeatURL.path] : ["lidawake", "off"]
+            if want { touchHeartbeat(force: true) } else { try? FileManager.default.removeItem(at: Self.heartbeatURL) }
+            DispatchQueue.global().async { _ = Helper.sudo(args) }
+        }
+        if want { touchHeartbeat() }
+    }
+
+    private func touchHeartbeat(force: Bool = false) {
+        guard force || Date().timeIntervalSince(lastHeartbeat) > 10 else { return }
+        lastHeartbeat = Date()
+        FileManager.default.createFile(atPath: Self.heartbeatURL.path, contents: Data())
+    }
+
+    private func lidChanged(closed: Bool) {
+        if closed {
+            guard lidLightWanted else { return }
+            lidMode = true
+            chargeLoop()
+        } else if lidMode {
+            lidMode = false
+            cb.releaseLid()
+            apply()
+        }
+    }
+
+    /// Charging finished (or unplugged) with the lid shut: fade out, let the Mac sleep.
+    private func endLidLight() {
+        chargeGen += 1
+        lidMode = false
+        cb.setLit(false, fade: 1.5, force: true)
+        syncLidAwake()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+            guard Lid.closed else { return }
+            Helper.run(["/usr/bin/pmset", "sleepnow"])
+        }
+    }
     @AppStorage("chargePulse") var chargePulse = true { didSet { if mode == .steady { apply() } } }
     @Published var power = PowerMonitor.State()
 
@@ -484,15 +593,28 @@ final class Glow: ObservableObject {
             Task { @MainActor in self?.refresh() }
         }
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: nil) { _ in
+            try? FileManager.default.removeItem(at: Glow.heartbeatURL)
+            _ = Helper.sudo(["lidawake", "off"])
+            Brightness.shared.releaseLid()
             // never leave the logo stuck dark mid-fade
             Brightness.shared.restore(off: UserDefaults.standard.string(forKey: "mode") == Mode.off.rawValue)
         }
         let ws = NSWorkspace.shared.notificationCenter
         ws.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.pause() }
+            Task { @MainActor in
+                guard let self else { return }
+                if Lid.closed, self.lidLightWanted {   // lid just shut while charging: keep going
+                    self.wasLidClosed = true
+                    if !self.lidMode { self.lidChanged(closed: true) }
+                } else { self.pause() }
+            }
         }
         ws.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.apply() }
+            Task { @MainActor in
+                guard let self else { return }
+                if self.lidMode, !Lid.closed { self.lidMode = false; self.cb.releaseLid() }
+                if !self.lidMode { self.apply() }
+            }
         }
         for sig in [SIGTERM, SIGINT] {
             signal(sig, SIG_IGN)
@@ -512,6 +634,9 @@ final class Glow: ObservableObject {
     private var signalSources: [DispatchSourceSignal] = []
 
     func refresh() {
+        let closed = Lid.closed
+        if closed != wasLidClosed { wasLidClosed = closed; lidChanged(closed: closed) }
+        syncLidAwake()
         guard let s = cb.state else { supported = false; return }
         supported = true
         nits = (s["FinalNits"] as? NSNumber)?.doubleValue ?? 0
@@ -566,6 +691,7 @@ final class Glow: ObservableObject {
             guard gen == chargeGen else { return }
             let pct = Double(power.percent) / 100
             let rise = 0.9 + 1.3 * pct          // 0.9 s nearly empty … 2.2 s nearly full
+            if lidMode { cb.holdLidOpen() }
             cb.swell(peak: pulsePeak, rise: rise, fall: 0.35)
             DispatchQueue.main.asyncAfter(deadline: .now() + rise + 0.35 + 0.5) { cycle() }
         }
@@ -576,6 +702,8 @@ final class Glow: ObservableObject {
     /// Plug in: two quick blips, then the charge pulse. Unplug or full: settle to steady.
     private func powerChanged(_ old: PowerMonitor.State, _ new: PowerMonitor.State) {
         power = new
+        if lidMode, !new.charging { endLidLight(); return }
+        syncLidAwake()
         guard mode == .steady, chargePulse, old.charging != new.charging else { return }
         chargeGen += 1
         let gen = chargeGen
@@ -652,6 +780,7 @@ final class Glow: ObservableObject {
             DispatchQueue.main.async {
                 self.busy = false
                 self.helperInstalled = Helper.installed
+                self.helperOutdated = Helper.outdated
                 if ok, self.helperInstalled { self.lockOn = true; self.applyLock() }
                 else if !ok { self.note = "Setup cancelled." }
             }
@@ -784,6 +913,21 @@ struct Panel: View {
                     }
                 }
                 .toggleStyle(.switch).controlSize(.mini)
+                if g.chargePulse {
+                    if g.helperInstalled && !g.helperOutdated {
+                        Toggle(isOn: $g.lidLight) {
+                            HStack(spacing: 5) {
+                                Image(systemName: "laptopcomputer").foregroundStyle(g.lidMode ? .green : .secondary)
+                                Text(g.lidMode ? "Lid closed: pulsing until charged" : "Keep pulsing with the lid closed").font(.caption)
+                            }
+                        }
+                        .toggleStyle(.switch).controlSize(.mini)
+                    } else {
+                        Button(g.helperOutdated ? "Update helper to pulse with the lid closed…" : "Enable brightness lock to pulse with the lid closed")
+                        { if g.helperOutdated { g.installHelper() } }
+                        .controlSize(.small).disabled(!g.helperOutdated)
+                    }
+                }
             }
         case .off:
             caption("Logo off.")
