@@ -4,12 +4,12 @@ set -e
 cd "$(dirname "$0")"
 APP=${APP:-~/Applications/LogoGlow.app}
 mkdir -p .build
-clang -O2 -fobjc-arc -framework Foundation main.m -o .build/logoglow
+clang -O2 -fobjc-arc -framework Foundation main.m -o .build/logoglow-cli
 swiftc -O -parse-as-library -swift-version 5 -target arm64-apple-macos15.0 App/LogoGlow.swift -o .build/LogoGlow
 pkill -x LogoGlow 2>/dev/null || true
 rm -rf "$APP"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp .build/LogoGlow "$APP/Contents/MacOS/LogoGlow"
-cp .build/logoglow "$APP/Contents/Resources/logoglow"
+cp .build/logoglow-cli "$APP/Contents/Resources/logoglow"
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

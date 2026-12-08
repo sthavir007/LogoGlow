@@ -228,10 +228,20 @@ enum Helper {
     }
 }
 
+// MARK: - Log (~/Library/Logs/LogoGlow.log)
+
+let logURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/LogoGlow.log")
+func log(_ msg: String) {
+    let line = "\(Date().formatted(date: .omitted, time: .standard)) \(msg)\n"
+    if let h = try? FileHandle(forWritingTo: logURL) { h.seekToEndOfFile(); h.write(Data(line.utf8)); try? h.close() }
+    else { try? Data(line.utf8).write(to: logURL) }
+}
+
 // MARK: - Music: tap system audio, find beats
 
 final class BeatDetector {
-    var onBeat: (() -> Void)?
+    /// strength 0…1, band 0 = bass, 1 = mids, 2 = highs
+    var onBeat: ((Float, Int) -> Void)?
     var onSilence: ((Bool) -> Void)?
     var sensitivity: Float = 0.5 // 0…1
 
@@ -240,9 +250,14 @@ final class BeatDetector {
     private var procID: AudioDeviceIOProcID?
     private let queue = DispatchQueue(label: "logoglow.audio", qos: .userInteractive)
 
-    private var lp: Float = 0
-    private var history = [Float](repeating: 0, count: 48)
+    // Three bands, each with its own running average: bass (kick), mids (snare, vocals, chords), highs (hats, claps).
+    private var lpLow: Float = 0, lpMid: Float = 0
+    private var history = [[Float]](repeating: [Float](repeating: 0, count: 48), count: 3)
     private var hi = 0
+    private var listening = false
+    private var buffers = 0, beatCount = 0
+    private var armed = [true, true, true]
+    private var lastReport = Date.distantPast
     private var lastBeat = Date.distantPast
     private var lastSound = Date.distantPast
     private var silent = true
@@ -251,6 +266,7 @@ final class BeatDetector {
 
     func start() -> String? {
         guard !running else { return nil }
+        listenForOutputChanges()
         let desc = CATapDescription(stereoGlobalTapButExcludeProcesses: [])
         desc.uuid = UUID()
         desc.isPrivate = true
@@ -281,6 +297,7 @@ final class BeatDetector {
         err = AudioDeviceStart(aggID, procID)
         guard err == noErr else { stop(); return "Couldn't start audio (\(err))." }
         running = true
+        log("audio tap started on \(Self.defaultOutputUID() ?? "?")")
         return nil
     }
 
@@ -293,42 +310,88 @@ final class BeatDetector {
         running = false
     }
 
+    /// Plugging in headphones (or switching to AirPods) changes the default output; the aggregate
+    /// device was built around the old one and goes quiet, so rebuild it on the new device.
+    private func listenForOutputChanges() {
+        guard !listening else { return }
+        listening = true
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                                              mScope: kAudioObjectPropertyScopeGlobal,
+                                              mElement: kAudioObjectPropertyElementMain)
+        AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, .main) { [weak self] _, _ in
+            guard let self, self.running else { return }
+            log("output device changed, restarting tap")
+            self.stop()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in _ = self?.start() }
+        }
+    }
+
     private func process(_ input: UnsafePointer<AudioBufferList>) {
         let abl = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input))
-        var sum: Float = 0, n = 0
+        var e: [Float] = [0, 0, 0]
+        var n = 0
         for buf in abl {
             guard let data = buf.mData else { continue }
-            let count = Int(buf.mDataByteSize) / MemoryLayout<Float>.size
+            let ch = max(Int(buf.mNumberChannels), 1)
+            let frames = Int(buf.mDataByteSize) / MemoryLayout<Float>.size / ch
             let s = data.assumingMemoryBound(to: Float.self)
-            for i in 0..<count {
-                lp += 0.02 * (s[i] - lp)          // ~150 Hz low-pass: kick drum & bass
-                sum += lp * lp
+            for f in 0..<frames {
+                var x: Float = 0
+                for c in 0..<ch { x += s[f * ch + c] }
+                x /= Float(ch)                       // mono mix
+                lpLow += 0.0194 * (x - lpLow)        // < ~150 Hz
+                lpMid += 0.279 * (x - lpMid)         // < ~2.5 kHz
+                let bass = lpLow, mid = lpMid - lpLow, high = x - lpMid
+                e[0] += bass * bass; e[1] += mid * mid; e[2] += high * high
             }
-            n += count
+            n += frames
         }
         guard n > 0 else { return }
-        let energy = sum / Float(n)
-        let avg = history.reduce(0, +) / Float(history.count)
-        history[hi] = energy; hi = (hi + 1) % history.count
+        for b in 0..<3 { e[b] /= Float(n) }
+        buffers += 1
+        if Date().timeIntervalSince(lastReport) > 10 {
+            lastReport = Date()
+            log(String(format: "audio %d buffers, %d beats, bass %.1e mid %.1e high %.1e", buffers, beatCount, e[0], e[1], e[2]))
+            buffers = 0; beatCount = 0
+        }
 
         let now = Date()
-        if energy > 1e-6 { lastSound = now }
+        if e[0] + e[1] + e[2] > 1e-6 { lastSound = now }
         let isSilent = now.timeIntervalSince(lastSound) > 1.5
         if isSilent != silent {
             silent = isSilent
             DispatchQueue.main.async { self.onSilence?(isSilent) }
         }
-        let ratio = 1.9 - 0.8 * sensitivity              // 1.1 (twitchy) … 1.9 (only big hits)
-        if !isSilent, energy > avg * ratio, energy > 2e-5, now.timeIntervalSince(lastBeat) > 0.14 {
+
+        let ratio = 1.9 - 0.8 * sensitivity                 // 1.1 (twitchy) … 1.9 (only big hits)
+        let bandRatio: [Float] = [ratio, ratio * 1.25, ratio * 1.6]   // highs are spiky: ask more of them
+        let floor: [Float] = [2e-5, 5e-6, 1.5e-6]
+        var best: Float = 0, bestBand = -1
+        for b in 0..<3 {
+            let avg = history[b].reduce(0, +) / Float(history[b].count)
+            if e[b] > floor[b], avg > 0 {
+                let over = e[b] / (avg * bandRatio[b])
+                // onset only: fire when a band jumps above its line, not on every buffer it stays there
+                if over > 1, armed[b], over > best { best = over; bestBand = b }
+                if over > 1 { armed[b] = false } else if over < 0.8 { armed[b] = true }
+            } else { armed[b] = true }
+            history[b][hi] = e[b]
+        }
+        hi = (hi + 1) % history[0].count
+
+        if !isSilent, bestBand >= 0, now.timeIntervalSince(lastBeat) > 0.2 {
             lastBeat = now
-            DispatchQueue.main.async { self.onBeat?() }
+            beatCount += 1
+            let strength = min((best - 1) / 1.5, 1)
+            let band = bestBand
+            DispatchQueue.main.async { self.onBeat?(strength, band) }
         }
     }
 
     private static func defaultOutputUID() -> String? {
         var dev = AudioObjectID(0)
         var size = UInt32(MemoryLayout<AudioObjectID>.size)
-        var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultSystemOutputDevice,
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice,
                                               mScope: kAudioObjectPropertyScopeGlobal,
                                               mElement: kAudioObjectPropertyElementMain)
         guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &dev) == noErr else { return nil }
@@ -378,6 +441,11 @@ final class AgentListener {
         ("Notification", .attention), ("Stop", .idle),
     ]
 
+    /// Sessions under ~/Agent (the always-on admin agent) don't drive the light.
+    static func hookCommand(_ e: AgentEvent) -> String {
+        "case \"${CLAUDE_PROJECT_DIR:-$PWD}\" in \"$HOME/Agent\"*) ;; *) /usr/bin/notifyutil -p \(prefix)\(e.rawValue) ;; esac"
+    }
+
     static var hooksInstalled: Bool {
         (try? String(contentsOf: settingsURL, encoding: .utf8))?.contains(prefix) ?? false
     }
@@ -398,7 +466,7 @@ final class AgentListener {
             }
             if installed {
                 groups.append(["matcher": "", "hooks": [["type": "command",
-                                                         "command": "/usr/bin/notifyutil -p \(prefix)\(agent.rawValue)"]]])
+                                                         "command": Self.hookCommand(agent)]]])
             }
             hooks[event] = groups.isEmpty ? nil : groups
         }
@@ -483,7 +551,7 @@ enum Mode: String, CaseIterable, Identifiable {
 @MainActor
 final class Glow: ObservableObject {
     @AppStorage("mode") private var storedMode = Mode.steady.rawValue
-    @AppStorage("breathePeriod") var breathePeriod = 3.0 { didSet { if mode == .breathe { apply() } } }
+    @AppStorage("breathePeriod") var breathePeriod = 3.0 { didSet { if active == .breathe { apply() } } }
     @AppStorage("musicSensitivity") var musicSensitivity = 0.5 { didSet { beats.sensitivity = Float(musicSensitivity) } }
     @AppStorage("lockOn") var lockOn = false
     @AppStorage("lockPercent") var lockPercent = 100.0
@@ -512,7 +580,7 @@ final class Glow: ObservableObject {
     }()
 
     var lidLightWanted: Bool {
-        lidLight && chargePulse && mode == .steady && power.charging && helperInstalled && !helperOutdated
+        lidLight && chargePulse && active == .steady && power.charging && helperInstalled && !helperOutdated
     }
 
     /// While charging (and wanted), keep the Mac from sleeping when the lid shuts, via the
@@ -557,10 +625,31 @@ final class Glow: ObservableObject {
             Helper.run(["/usr/bin/pmset", "sleepnow"])
         }
     }
-    @AppStorage("chargePulse") var chargePulse = true { didSet { if mode == .steady { apply() } } }
+    @AppStorage("chargePulse") var chargePulse = true { didSet { if active == .steady { apply() } } }
     @Published var power = PowerMonitor.State()
 
-    @Published var mode: Mode = .steady { didSet { storedMode = mode.rawValue; apply() } }
+    @Published var mode: Mode = .steady { didSet { storedMode = mode.rawValue; updateAuto(); apply() } }
+    /// Auto: Claude Code working → Agents light; Spotify playing → Music; otherwise the mode you picked.
+    @AppStorage("autoSwitch") var autoSwitch = true { didSet { updateAuto(); apply() } }
+    @Published private(set) var autoMode: Mode?
+    var active: Mode { autoMode ?? mode }
+    private var spotifyPlaying = false
+    private var lastAgentEvent = Date.distantPast
+
+    private func updateAuto() {
+        var next: Mode?
+        if autoSwitch {
+            let age = Date().timeIntervalSince(lastAgentEvent)
+            let claudeBusy = (agentEvent == .working && age < 600) || (agentEvent == .attention && age < 60)
+            if claudeBusy { next = .agents }
+            else if spotifyPlaying { next = .music }
+        }
+        if next == mode { next = nil }
+        guard next != autoMode else { return }
+        let before = active
+        autoMode = next
+        if active != before { apply() }
+    }
     @Published var nits: Double = 0
     @Published var screenNits: Double = 0
     @Published var lux: Double = 0
@@ -586,9 +675,27 @@ final class Glow: ObservableObject {
         if breathePeriod < 1.5 { breathePeriod = 3 }
         mode = Mode(rawValue: storedMode) ?? .steady
         beats.sensitivity = Float(musicSensitivity)
-        beats.onBeat = { [weak self] in self?.flash() }
+        beats.onBeat = { [weak self] strength, band in self?.flash(strength: strength, band: band) }
         beats.onSilence = { [weak self] s in self?.musicSilent = s; self?.cb.setLit(s, fade: s ? 0.8 : 0.4) }
         agents.onEvent = { [weak self] e in self?.agentChanged(e) }
+        DistributedNotificationCenter.default().addObserver(forName: Notification.Name("com.spotify.client.PlaybackStateChanged"), object: nil, queue: .main) { [weak self] n in
+            let state = n.userInfo?["Player State"] as? String
+            Task { @MainActor in
+                guard let self else { return }
+                self.spotifyPlaying = state == "Playing"
+                log("spotify \(state ?? "?")")
+                self.updateAuto()
+            }
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { [weak self] n in
+            let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            guard app?.bundleIdentifier == "com.spotify.client" else { return }
+            Task { @MainActor in self?.spotifyPlaying = false; self?.updateAuto() }
+        }
+        // stale "working" (Claude killed mid-task, no Stop hook) expires after 10 min
+        Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.updateAuto() }
+        }
         Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
         }
@@ -649,12 +756,14 @@ final class Glow: ObservableObject {
         chargeGen += 1
         timer?.invalidate(); timer = nil
         flashOff?.cancel()
-        if mode != .music, beats.running { beats.stop() }
-        if mode != .agents { agents.stop() }
+        if active != .music, beats.running { beats.stop() }
+        if active != .agents, !autoSwitch { agents.stop() }
         note = nil
         cb.ensureEnabled()
+        if autoSwitch { agents.start() }
+        log("mode \(active.rawValue)\(autoMode != nil ? " (auto)" : "")")
 
-        switch mode {
+        switch active {
         case .steady:
             if chargePulse, power.charging { chargeLoop() }
             else { cb.setLit(true, fade: 0.6, force: true) }
@@ -704,7 +813,7 @@ final class Glow: ObservableObject {
         power = new
         if lidMode, !new.charging { endLidLight(); return }
         syncLidAwake()
-        guard mode == .steady, chargePulse, old.charging != new.charging else { return }
+        guard active == .steady, chargePulse, old.charging != new.charging else { return }
         chargeGen += 1
         let gen = chargeGen
         if new.charging {
@@ -742,14 +851,19 @@ final class Glow: ObservableObject {
     }
 
     /// Music: snap up on the beat, then glide back down.
-    private func flash() {
-        guard mode == .music, !musicSilent else { return }
-        cb.swell(peak: pulsePeak, rise: 0.05, fall: 0.45)
+    /// Louder hits glow brighter; bass rings out longest, hats are a quick blink.
+    private func flash(strength: Float, band: Int) {
+        guard active == .music, !musicSilent else { return }
+        let peak = pulsePeak * (0.45 + 0.55 * Double(strength))
+        let fall = [0.45, 0.3, 0.18][band]
+        cb.swell(peak: peak, rise: 0.04, fall: fall)
     }
 
     private func agentChanged(_ e: AgentEvent) {
         agentEvent = e
-        guard mode == .agents else { return }
+        lastAgentEvent = Date()
+        updateAuto()
+        guard active == .agents else { return }
         timer?.invalidate(); timer = nil
         switch e {
         case .idle:      cb.setLit(true, fade: 0.8, force: true)
@@ -797,7 +911,7 @@ final class Glow: ObservableObject {
     func setHooks(_ on: Bool) {
         note = AgentListener.setHooks(installed: on)
         hooksInstalled = AgentListener.hooksInstalled
-        if mode == .agents, note == nil, !on { note = "Disconnected from Claude Code." }
+        if active == .agents, note == nil, !on { note = "Disconnected from Claude Code." }
     }
 
     func setLaunchAtLogin(_ on: Bool) {
@@ -892,15 +1006,24 @@ struct Panel: View {
     }
 
     var modes: some View {
-        HStack(spacing: 6) {
-            ForEach(Mode.allCases) { m in
-                ModeButton(mode: m, selected: g.mode == m) { g.mode = m }
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                ForEach(Mode.allCases) { m in
+                    ModeButton(mode: m, selected: g.active == m) { g.mode = m }
+                }
             }
+            Toggle(isOn: $g.autoSwitch) {
+                Text(g.autoMode == .music ? "Auto · Spotify is playing → Music"
+                     : g.autoMode == .agents ? "Auto · Claude is working → Agents"
+                     : "Auto: Music when Spotify plays, Agents when Claude works")
+                    .font(.caption)
+            }
+            .toggleStyle(.switch).controlSize(.mini)
         }
     }
 
     @ViewBuilder var modeOptions: some View {
-        switch g.mode {
+        switch g.active {
         case .steady:
             VStack(alignment: .leading, spacing: 6) {
                 caption(g.lockOn ? "Lit, locked at \(Int(g.lockPercent))%." : "Lit, following Apple's automatic brightness.")
